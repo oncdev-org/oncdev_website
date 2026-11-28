@@ -200,3 +200,8 @@
         padding: 20px;
     }
 }
+
+/* Archived legal pages start with a version date. Preserve their signed-off HTML. */
+.legal-content:not(.legal-document) > p:first-child:has(+ p + h2) {
+    display: none;
+}
