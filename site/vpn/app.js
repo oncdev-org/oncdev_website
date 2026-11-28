@@ -1,13 +1,16 @@
 // Конфигурация API: для тестов локально, для продакшена - домен с HTTPS на VPS
 const API_BASE = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1' 
-    ? 'http://localhost:8021' 
-    : 'https://oncdev.duckdns.org:8021'; // Используем рабочий домен с действующим SSL-сертификатом
+    ? 'http://localhost:8021/api'
+    : 'https://venus.oncdev.net/bot-api';
 
 let currentTab = 'buy';
 
 let currentStep = 1;
-let plans = [];
-let sbpDetails = {};
+let plans = null;
+let sbpDetails = null;
+let legalInfo = null;
+let checkout = null;
+let quoting = false;
 let selectedPlanId = null;
 let discountMultiplier = 1.0;
 let promoApplied = false;
@@ -17,6 +20,7 @@ let selectedFile = null;
 document.addEventListener('DOMContentLoaded', () => {
     fetchPlans();
     setupDragAndDrop();
+    setupStorageNotice();
 
     // Interactive background blob (matched with OnCube design)
     const interactiveBlob = document.getElementById('interactive-blob');
@@ -39,6 +43,25 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 });
 
+function setupStorageNotice() {
+    const notice = document.getElementById('storage-notice');
+    const key = 'oncdev-storage-notice';
+    try {
+        if (localStorage.getItem(key) === 'dismissed') return;
+    } catch {
+        // The notice also works when browser storage is unavailable.
+    }
+    notice.classList.remove('hidden');
+    document.getElementById('dismiss-storage-notice').addEventListener('click', () => {
+        try {
+            localStorage.setItem(key, 'dismissed');
+        } catch {
+            // The notice can still be closed for this page visit.
+        }
+        notice.classList.add('hidden');
+    });
+}
+
 // Tab Navigation
 function switchTab(tab) {
     if (tab === currentTab) return;
@@ -56,57 +79,75 @@ function switchTab(tab) {
 // Fetch plans and payment details from API
 async function fetchPlans() {
     try {
-        const response = await fetch(`${API_BASE}/api/plans`);
+        const response = await fetch(`${API_BASE}/plans`);
         if (!response.ok) throw new Error('Ошибка сети при получении тарифов');
         
         const data = await response.json();
         plans = data.plans;
-        sbpDetails = data.sbp_details;
+        legalInfo = data.legal || null;
+        if (legalInfo) {
+            document.getElementById('checkout-offer').href = legalInfo.documents.offer.url;
+            document.getElementById('checkout-terms').href = legalInfo.documents.terms.url;
+            document.getElementById('checkout-offer').textContent = `оферту (${legalInfo.version})`;
+        }
         
         renderPlans();
-        renderRequisites();
+        validateAccountStep();
     } catch (error) {
         console.error('Failed to fetch plans:', error);
-        const container = document.getElementById('plans-container');
-        if (container) {
-            container.innerHTML = `
-                <div class="alert alert-danger" style="grid-column: 1 / -1;">
-                    <i class="fa-solid fa-circle-exclamation"></i>
-                    <span>Не удалось загрузить тарифные планы. Пожалуйста, обновите страницу.</span>
-                </div>
-            `;
-        }
+        plans = [];
+        renderPlans();
     }
+}
+
+function selectProduct(product) {
+    const showWhiteLists = product === 'bundle';
+    const bundleButton = document.querySelector('[data-product="bundle"]');
+    const baseButton = document.querySelector('[data-product="base"]');
+    bundleButton.setAttribute('aria-expanded', String(showWhiteLists));
+    bundleButton.classList.toggle('selected', showWhiteLists);
+    baseButton.setAttribute('aria-pressed', String(!showWhiteLists));
+    baseButton.classList.toggle('selected', !showWhiteLists);
+    document.getElementById('white-lists-info').classList.toggle('hidden', !showWhiteLists);
+
+    if (!showWhiteLists) goToStep(2);
 }
 
 // Render plans dynamically
 function renderPlans() {
     const container = document.getElementById('plans-container');
-    if (!container) return;
-    
+    if (!container || !plans) return;
+    if (!plans.length) {
+        container.innerHTML = '<div class="alert alert-danger" role="alert" style="grid-column: 1 / -1;">Тарифы недоступны. Обновите страницу и попробуйте снова.</div>';
+        validatePlanStep();
+        return;
+    }
+
     container.innerHTML = '';
     
     plans.forEach(plan => {
         const oldPrice = promoApplied ? plan.price : null;
         const currentPrice = promoApplied ? Math.floor(plan.price * discountMultiplier) : plan.price;
         
-        const card = document.createElement('div');
+        const card = document.createElement('button');
+        card.type = 'button';
+        card.setAttribute('aria-pressed', String(selectedPlanId === plan.id));
         card.className = `plan-card ${selectedPlanId === plan.id ? 'selected' : ''}`;
         card.setAttribute('id', `plan-${plan.id}`);
         card.onclick = () => selectPlan(plan.id);
         
         card.innerHTML = `
-            <div class="plan-name">${plan.name}</div>
-            <div class="plan-price-box">
+            <span class="plan-name">${plan.name}</span>
+            <span class="plan-price-box">
                 ${oldPrice ? `<span class="plan-price-old">${oldPrice}₽</span>` : ''}
                 <span class="plan-price">${currentPrice}₽</span>
-            </div>
-            <div class="plan-period">${plan.days} дней доступа</div>
+            </span>
+            <span class="plan-period">${plan.days} дней доступа</span>
         `;
         container.appendChild(card);
     });
     
-    validateStep1();
+    validatePlanStep();
 }
 
 // Render requisites dynamically
@@ -127,32 +168,43 @@ function renderRequisites() {
 
 // Select plan handler
 function selectPlan(planId) {
+    if (selectedPlanId !== planId) removeSelectedFile();
     // Deselect previous
     if (selectedPlanId) {
         const prevCard = document.getElementById(`plan-${selectedPlanId}`);
-        if (prevCard) prevCard.classList.remove('selected');
+        if (prevCard) {
+            prevCard.classList.remove('selected');
+            prevCard.setAttribute('aria-pressed', 'false');
+        }
     }
     
     // Select new
     selectedPlanId = planId;
     const card = document.getElementById(`plan-${planId}`);
-    if (card) card.classList.add('selected');
+    if (card) {
+        card.classList.add('selected');
+        card.setAttribute('aria-pressed', 'true');
+    }
     
-    validateStep1();
+    validatePlanStep();
 }
 
 // Validations for step progression
-function validateStep1() {
-    const btn = document.getElementById('btn-goto-step-2');
-    if (btn) btn.disabled = (selectedPlanId === null);
+function validatePlanStep() {
+    const btn = document.getElementById('btn-goto-step-3');
+    if (btn) btn.disabled = !selectedPlanId;
 }
 
-function validateStep2() {
+function validateAccountStep() {
     const usernameInput = document.getElementById('buy-username');
-    const btn = document.getElementById('btn-goto-step-3');
+    const btn = document.getElementById('btn-goto-step-4');
     const checkbox = document.getElementById('no-username-checkbox');
     const noTgCheckbox = document.getElementById('no-tg-access-checkbox');
     if (!usernameInput || !btn) return;
+    if (!legalInfo || quoting || !document.getElementById('accept-offer-checkbox').checked) {
+        btn.disabled = true;
+        return;
+    }
     
     if (noTgCheckbox && noTgCheckbox.checked) {
         btn.disabled = false;
@@ -195,7 +247,7 @@ function toggleUsernameField(checkbox) {
         usernameInput.value = '';
         hint.textContent = 'Никнейм должен быть указан без ошибок — по нему привязывается VPN.';
     }
-    validateStep2();
+    validateAccountStep();
 }
 
 function toggleNoTgAccessField(checkbox) {
@@ -220,11 +272,11 @@ function toggleNoTgAccessField(checkbox) {
         hint.textContent = 'Никнейм должен быть указан без ошибок — по нему привязывается VPN.';
         if (noTgWarning) noTgWarning.classList.add('hidden');
     }
-    validateStep2();
+    validateAccountStep();
 }
 
 // Validation for Step 3
-function validateStep3() {
+function validatePaymentStep() {
     const btn = document.getElementById('btn-submit-order');
     if (btn) btn.disabled = (selectedFile === null);
 }
@@ -267,9 +319,8 @@ function goToStep(step) {
     // Update step
     currentStep = step;
     
-    // Prepare data for Step 3 summary if entering it
-    if (step === 3) {
-        prepareStep3Summary();
+    if (step === 4) {
+        preparePaymentSummary();
     }
     
     // Show new step
@@ -304,7 +355,7 @@ function applyPromoCode() {
 }
 
 // Prepare Step 3 Order Summary
-function prepareStep3Summary() {
+function preparePaymentSummary() {
     const usernameInput = document.getElementById('buy-username');
     const checkbox = document.getElementById('no-username-checkbox');
     let username = usernameInput.value.trim();
@@ -313,7 +364,7 @@ function prepareStep3Summary() {
     if (!plan) return;
     
     const originalPrice = plan.price;
-    const finalPrice = promoApplied ? Math.floor(originalPrice * discountMultiplier) : originalPrice;
+    const finalPrice = checkout.price;
     
     const oldPriceEl = document.getElementById('summary-old-price');
     const priceEl = document.getElementById('summary-price');
@@ -328,7 +379,7 @@ function prepareStep3Summary() {
     }
     
     priceEl.textContent = `${finalPrice} руб.`;
-    planEl.textContent = `${plan.name} (${plan.days} дней)`;
+    planEl.textContent = `Обычный VPN, ${plan.name}`;
     
     const noTgCheckbox = document.getElementById('no-tg-access-checkbox');
     if (noTgCheckbox && noTgCheckbox.checked) {
@@ -344,6 +395,7 @@ function prepareStep3Summary() {
 function setupDragAndDrop() {
     // Global Clipboard Paste Listener (Ctrl+V / Paste)
     window.addEventListener('paste', (e) => {
+        if (currentTab !== 'buy' || currentStep !== 4) return;
         // If user is actively typing in a text field without clipboard files, allow default text paste
         const activeTag = document.activeElement ? document.activeElement.tagName : '';
         const activeType = document.activeElement ? document.activeElement.type : '';
@@ -374,13 +426,6 @@ function setupDragAndDrop() {
         }
 
         if (fileToProcess) {
-            // If user is currently on another step, switch to step 3
-            if (currentTab === 'buy' && currentStep < 3) {
-                if (!selectedPlanId && plans.length > 0) {
-                    selectPlan(plans[0].id);
-                }
-                goToStep(3);
-            }
             processFile(fileToProcess);
             showToast('Скриншот успешно вставлен из буфера обмена!');
             e.preventDefault();
@@ -555,7 +600,7 @@ function processFile(file) {
         if (dropzone) dropzone.classList.add('hidden');
         if (previewContainer) previewContainer.classList.remove('hidden');
         
-        validateStep3();
+        validatePaymentStep();
     } else {
         const dropzone = document.getElementById('dropzone');
         const uploadText = dropzone ? dropzone.querySelector('.upload-text') : null;
@@ -584,7 +629,7 @@ function processFile(file) {
             if (previewContainer) previewContainer.classList.remove('hidden');
             
             if (uploadText) uploadText.textContent = originalText;
-            validateStep3();
+            validatePaymentStep();
         }).catch(err => {
             console.warn('Compression bypassed, using original file:', err);
             selectedFile = file;
@@ -606,7 +651,7 @@ function processFile(file) {
             if (previewContainer) previewContainer.classList.remove('hidden');
             
             if (uploadText) uploadText.textContent = originalText;
-            validateStep3();
+            validatePaymentStep();
         });
     }
 }
@@ -628,13 +673,10 @@ function removeSelectedFile() {
         fileIcon.style.color = '';
     }
     
-    validateStep3();
+    validatePaymentStep();
 }
 
-// Submit payment order
-async function submitOrder() {
-    if (!selectedPlanId || !selectedFile) return;
-    
+function checkoutUsername() {
     const usernameInput = document.getElementById('buy-username');
     const checkbox = document.getElementById('no-username-checkbox');
     const noTgCheckbox = document.getElementById('no-tg-access-checkbox');
@@ -648,8 +690,51 @@ async function submitOrder() {
     } else {
         username = username.replace(/^@/, '');
     }
-    
-    const promoCode = document.getElementById('buy-promo').value.trim();
+    return username;
+}
+
+async function openPayment() {
+    const error = document.getElementById('checkout-error');
+    if (quoting || !legalInfo || !selectedPlanId || !document.getElementById('accept-offer-checkbox').checked) return;
+    const details = {
+        username: checkoutUsername(),
+        plan_id: selectedPlanId,
+        promo_code: document.getElementById('buy-promo').value.trim(),
+        product: 'base',
+        offer_version: legalInfo.version,
+    };
+    const selection = JSON.stringify(details);
+    if (checkout?.selection !== selection) {
+        checkout = {acceptanceId: 'web:' + crypto.randomUUID().replaceAll('-', ''), selection};
+    }
+    const current = checkout;
+    quoting = true;
+    error.textContent = '';
+    validateAccountStep();
+    try {
+        const form = new URLSearchParams({...details, action: 'accept_offer', acceptance_id: current.acceptanceId});
+        const response = await fetch(`${API_BASE}/submit-payment`, {method: 'POST', body: form});
+        const data = await response.json();
+        if (!response.ok || !data.success) throw new Error(data.error || 'Не удалось подготовить заказ.');
+        if (currentStep !== 3 || current !== checkout || selectedPlanId !== details.plan_id ||
+            checkoutUsername() !== details.username ||
+            document.getElementById('buy-promo').value.trim() !== details.promo_code ||
+            !document.getElementById('accept-offer-checkbox').checked) return;
+        current.price = data.price;
+        sbpDetails = data.sbp_details;
+        renderRequisites();
+        goToStep(4);
+    } catch (failure) {
+        error.textContent = failure.message || 'Не удалось подготовить заказ. Попробуйте ещё раз.';
+    } finally {
+        quoting = false;
+        validateAccountStep();
+    }
+}
+
+// Submit payment order
+async function submitOrder() {
+    if (currentStep !== 4 || !checkout || !selectedFile) return;
     
     const btn = document.getElementById('btn-submit-order');
     const btnText = document.getElementById('submit-btn-text');
@@ -662,13 +747,11 @@ async function submitOrder() {
     errorAlert.classList.add('hidden');
     
     const formData = new FormData();
-    formData.append('username', username);
-    formData.append('plan_id', selectedPlanId);
-    formData.append('promo_code', promoCode);
+    formData.append('acceptance_id', checkout.acceptanceId);
     formData.append('screenshot', selectedFile);
     
     try {
-        const response = await fetch(`${API_BASE}/api/submit-payment`, {
+        const response = await fetch(`${API_BASE}/submit-payment`, {
             method: 'POST',
             body: formData
         });
@@ -676,17 +759,17 @@ async function submitOrder() {
         const data = await response.json();
         
         if (response.ok && data.success) {
-            // Setup step 4 (Success page)
+            // Populate the order confirmation
             document.getElementById('success-saved-code').textContent = data.payment_code;
             const noTgNotice = document.getElementById('no-tg-success-notice');
             if (noTgNotice) {
-                if (noTgCheckbox && noTgCheckbox.checked) {
+                if (checkoutUsername() === 'tmp_pending') {
                     noTgNotice.classList.remove('hidden');
                 } else {
                     noTgNotice.classList.add('hidden');
                 }
             }
-            goToStep(4);
+            goToStep(5);
         } else {
             throw new Error(data.error || 'Неизвестная ошибка на сервере');
         }
@@ -704,6 +787,13 @@ async function submitOrder() {
 // Reset form wizard
 function resetForm() {
     // Reset wizard variables
+    checkout = null;
+    document.getElementById('accept-offer-checkbox').checked = false;
+    document.getElementById('checkout-error').textContent = '';
+    document.getElementById('white-lists-info').classList.add('hidden');
+    document.querySelector('[data-product="bundle"]').setAttribute('aria-expanded', 'false');
+    document.querySelector('[data-product="base"]').setAttribute('aria-pressed', 'false');
+    document.querySelectorAll('[data-product]').forEach(button => button.classList.remove('selected'));
     selectedPlanId = null;
     selectedFile = null;
     promoApplied = false;
@@ -731,7 +821,7 @@ function resetForm() {
     const progressLine = document.getElementById('progress-line');
     if (progressLine) progressLine.style.background = 'rgba(255, 255, 255, 0.06)';
     
-    document.getElementById('step-4').classList.remove('active');
+    document.getElementById('step-5').classList.remove('active');
     document.getElementById('step-1').classList.add('active');
     
     renderPlans();
@@ -772,7 +862,7 @@ async function handleCheckOrder(event) {
     resDeclined.classList.add('hidden');
     
     try {
-        const response = await fetch(`${API_BASE}/api/check-order?code=${encodeURIComponent(code)}`);
+        const response = await fetch(`${API_BASE}/check-order?code=${encodeURIComponent(code)}`);
         const data = await response.json();
         
         loading.classList.add('hidden');
